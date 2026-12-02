@@ -54,6 +54,7 @@ try {
   mkdirSync(join(source, 'dist-electron'), {recursive:true});
   mkdirSync(join(resources, 'native-image'), {recursive:true});
   mkdirSync(join(resources, 'vc-runtime'), {recursive:true});
+  mkdirSync(join(resources, 'updater'), {recursive:true});
   writeFileSync(join(source, 'node_modules/@napi-rs/image/package.json'), JSON.stringify({version:'1.15.0'}));
   writeFileSync(join(source, 'node_modules/@napi-rs/image/index.js'), 'module.exports = {};');
   writeFileSync(join(source, 'package.json'), JSON.stringify({main:'dist-electron/windows-native-bootstrap.js', version:'2.1.0'}));
@@ -64,7 +65,14 @@ try {
   await assert.rejects(verify(context));
   copyFileSync('apps/desktop-app/resources/native-image/image.win32-x64-msvc.node', join(resources, 'native-image/image.win32-x64-msvc.node'));
   copyFileSync(vcRuntimePath('x64'),join(resources,'vc-runtime/VC_redist.x64.exe'));
+  await assert.rejects(verify(context), /ENOENT/);
+  const helperPath = join(resources, 'updater/windows-install.ps1');
+  copyFileSync('apps/desktop-app/resources/updater/windows-launch.ps1', join(resources, 'updater/windows-launch.ps1'));
+  copyFileSync('apps/desktop-app/resources/updater/windows-install.ps1', helperPath);
   await verify(context);
+  writeFileSync(helperPath, 'corrupted helper');
+  await assert.rejects(verify(context), /güncelleme yardımcısı kaynak ile uyuşmuyor/);
+  copyFileSync('apps/desktop-app/resources/updater/windows-install.ps1', helperPath);
   writeFileSync(join(resources, 'native-image/image.win32-x64-msvc.node'), 'ELF');
   await assert.rejects(verify(context));
   const x86 = {...context, arch:0};

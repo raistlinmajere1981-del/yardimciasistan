@@ -9,11 +9,14 @@ $utf8 = New-Object System.Text.UTF8Encoding($false)
 function Write-JsonAtomic($file, $value) {
     $temp = "$file.$PID.tmp"
     [IO.File]::WriteAllText($temp, ($value | ConvertTo-Json -Depth 5), $utf8)
-    if ([IO.File]::Exists($file)) { [IO.File]::Replace($temp, $file, $null) }
+    if ([IO.File]::Exists($file)) { [IO.File]::Replace($temp, $file, [NullString]::Value) }
     else { [IO.File]::Move($temp, $file) }
 }
 function Read-Json($file) {
-    try { return ([IO.File]::ReadAllText($file) | ConvertFrom-Json) } catch { return $null }
+    try {
+        $reader = [IO.StreamReader]::new([IO.File]::Open($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)))
+        try { return ($reader.ReadToEnd() | ConvertFrom-Json) } finally { $reader.Dispose() }
+    } catch { return $null }
 }
 function Assert-PlainPath([string]$value) {
     if ($value -notmatch '^[A-Za-z]:\\' -or $value -match '[\x00-\x1f"<>|]' -or $value.Substring(2).Contains(':')) {
@@ -28,6 +31,7 @@ function Assert-PlainPath([string]$value) {
     }
     return $full
 }
+$stage = 'request-validation'
 try {
     if ($session -notmatch '^[a-f0-9-]{36}$' -or
         [IO.Path]::GetFullPath($RequestPath) -cne (Join-Path $directory 'request.json')) { throw 'Geçersiz güncelleme isteği.' }
@@ -42,9 +46,11 @@ try {
     $expectedDownload = Join-Path (Join-Path $updates 'downloads') ([IO.Path]::GetFileName($installerPath))
     if ($installerPath -ine $expectedDownload -or [IO.Path]::GetFileName($installerPath) -notmatch '^[A-Za-z0-9._-]+\.exe$' -or
         [IO.Path]::GetExtension($appPath) -ine '.exe') { throw 'Güvenli indirme yolu doğrulanamadı.' }
+    $stage = 'parent-validation'
     $parent = Get-Process -Id $request.parentPid
     if ($parent.MainModule.FileName -ine $appPath) { throw 'Güncelleme isteyen uygulama doğrulanamadı.' }
     $null = $parent.Handle # Retain this exact process identity; never kill by PID/name.
+    $stage = 'wpf-initialization'
     Add-Type -AssemblyName PresentationFramework
     [xml]$xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -62,7 +68,7 @@ try {
   </StackPanel>
 </Window>
 '@
-    $window = [Windows.Markup.XamlReader]::Load((New-Object Xml.XmlNodeReader $xaml))
+    $window = [System.Windows.Markup.XamlReader]::Load([System.Xml.XmlNodeReader]::new($xaml))
     $heading = $window.FindName('Heading'); $detail = $window.FindName('Detail')
     $activity = $window.FindName('Activity'); $closeButton = $window.FindName('CloseButton')
     $footnote = $window.FindName('Footnote')
@@ -83,14 +89,17 @@ try {
         $session = $request.session; $installer = $null; $stream = $null
         $utf8 = New-Object System.Text.UTF8Encoding($false)
         function Read-Json($file) {
-            try { return ([IO.File]::ReadAllText($file) | ConvertFrom-Json) } catch { return $null }
+            try {
+                $reader = [IO.StreamReader]::new([IO.File]::Open($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)))
+                try { return ($reader.ReadToEnd() | ConvertFrom-Json) } finally { $reader.Dispose() }
+            } catch { return $null }
         }
         function Status($phase, $message, $outcome = '') {
             $value = @{ session = $session; phase = $phase; message = $message; outcome = $outcome; at = [DateTime]::UtcNow.ToString('o') }
             if ($null -ne $installer) { $value.installerPid = $installer.Id }
             $file = Join-Path $directory 'status.json'; $temp = "$file.worker.tmp"
             [IO.File]::WriteAllText($temp, ($value | ConvertTo-Json), $utf8)
-            if ([IO.File]::Exists($file)) { [IO.File]::Replace($temp, $file, $null) }
+            if ([IO.File]::Exists($file)) { [IO.File]::Replace($temp, $file, [NullString]::Value) }
             else { [IO.File]::Move($temp, $file) }
         }
         function Confirmed {
@@ -98,8 +107,8 @@ try {
             return ($null -ne $ack -and $ack.session -ceq $session -and $ack.targetVersion -ceq $request.targetVersion)
         }
         try {
-            # This worker starts only from ContentRendered. Acknowledging here
-            # also proves that its script parsed and initialized successfully.
+            # The UI starts this worker only after the native window is loaded
+            # and visible. Acknowledging also proves the runspace initialized.
             Status 'ready' 'Uygulamanın kapanması bekleniyor.'
             $deadline = [DateTime]::UtcNow.AddSeconds(120)
             while ((Read-Json (Join-Path $directory 'proceed.json')).session -cne $session) {
@@ -161,26 +170,54 @@ try {
                 }
                 Start-Sleep -Milliseconds 500
             }
-            Status 'unverified' 'Kurucu hata bildirmedi ancak yeni sürümün açılışı doğrulanamadı. Yardımcı Asistan’ı kısayolundan açıp sürümü kontrol edin. Sorun sürerse destek alın.'
+            Status 'unverified' 'Kurucu hata bildirmedi ancak yeni sürümün açılışı doğrulanamadı. Yardımcı Asistan uygulamasını kısayolundan açıp sürümü kontrol edin. Sorun sürerse destek alın.'
         } catch {
             if ($_.Exception.NativeErrorCode -eq 1223 -or $_.Exception.InnerException.NativeErrorCode -eq 1223) {
                 Status 'error' 'Windows yönetici izni iptal edildi. Güncelleme kurulmadı. Uygulamayı açıp tekrar deneyebilirsiniz.' 'permission-cancelled'
             } else { Status 'error' $_.Exception.Message }
         } finally { if ($null -ne $stream) { $stream.Dispose() } }
     }
-    $window.Add_ContentRendered({
-        # Readiness means WPF has actually rendered; a spawn event is insufficient.
+    function Start-InstallWorker {
+        # ContentRendered is not a reliable sole trigger in every PowerShell host.
+        # The dispatcher timer also checks the loaded, visible native window.
+        if ($null -ne $script:worker -or $script:terminal) { return }
         try {
             $script:worker = [PowerShell]::Create()
             $null = $script:worker.AddScript($work.ToString()).AddArgument($request).AddArgument($directory).AddArgument($parent).AddArgument($installerPath).AddArgument($appPath)
             $script:operation = $script:worker.BeginInvoke()
         } catch {
-            Write-JsonAtomic $statusPath @{ session = $session; phase = 'error'; message = 'Kurulum yardımcısı başlatılamadı. Uygulama açık bırakıldı.' }
+            Write-JsonAtomic $statusPath @{ session = $session; phase = 'error'; message = ('Kurulum yardımcısı başlatılamadı: ' + $_.Exception.Message); stage = 'worker-start' }
+            $script:terminal = $true
+        }
+    }
+    $window.Add_ContentRendered({
+        if ($window.IsLoaded -and $window.IsVisible -and
+            ([System.Windows.Interop.WindowInteropHelper]::new($window)).Handle -ne [IntPtr]::Zero) {
+            Start-InstallWorker
         }
     })
-    $timer = New-Object Windows.Threading.DispatcherTimer
+    $timer = [System.Windows.Threading.DispatcherTimer]::new([System.Windows.Threading.DispatcherPriority]::Background)
     $timer.Interval = [TimeSpan]::FromMilliseconds(300)
     $timer.Add_Tick({
+        if ($null -eq $script:worker -and [IO.File]::Exists((Join-Path $directory 'cancel.json'))) {
+            $script:terminal = $true; $timer.Stop(); $window.Close(); return
+        }
+        # Background-priority ticks run after layout/render work. Require a
+        # real HWND and a visible, loaded window before starting the worker.
+        if ($null -eq $script:worker -and -not $script:terminal -and
+            $window.IsLoaded -and $window.IsVisible -and
+            ([System.Windows.Interop.WindowInteropHelper]::new($window)).Handle -ne [IntPtr]::Zero) {
+            Start-InstallWorker
+        }
+        if ($null -ne $script:operation -and $script:operation.IsCompleted) {
+            $state = Read-Json $statusPath
+            if ($null -eq $state) {
+                $reason = 'Kurulum yardımcısı hazır sinyali vermeden durdu.'
+                try { $null = $script:worker.EndInvoke($script:operation) } catch { $reason += ' ' + $_.Exception.Message }
+                if ($script:worker.Streams.Error.Count -gt 0) { $reason += ' ' + $script:worker.Streams.Error[0].ToString() }
+                Write-JsonAtomic $statusPath @{ session = $session; phase = 'error'; message = $reason; stage = 'worker-initialization' }
+            }
+        }
         $ack = Read-Json (Join-Path $directory 'success.json')
         if ($ack.session -ceq $session -and $ack.targetVersion -ceq $request.targetVersion) {
             $script:terminal = $true; $timer.Stop(); $window.Close(); return
@@ -196,15 +233,20 @@ try {
         } elseif ($null -ne $script:operation -and $script:operation.IsCompleted) {
             $script:terminal = $true; $timer.Stop(); $activity.Visibility = 'Collapsed'; $closeButton.Visibility = 'Visible'
             $heading.Text = 'Sonuç doğrulanamadı'; $detail.Text = 'Kurulum yardımcısı durdu. Uygulamayı yeniden açarak güncelleme durumunu kontrol edin.'
-            Write-JsonAtomic $statusPath @{ session = $session; phase = 'unverified'; installerPid = $state.installerPid }
+            $reason = $detail.Text
+            try { $null = $script:worker.EndInvoke($script:operation) } catch { $reason += ' ' + $_.Exception.Message }
+            if ($script:worker.Streams.Error.Count -gt 0) { $reason += ' ' + $script:worker.Streams.Error[0].ToString() }
+            $detail.Text = $reason
+            Write-JsonAtomic $statusPath @{ session = $session; phase = 'unverified'; installerPid = $state.installerPid; message = $reason; stage = 'worker-completion' }
         }
     })
+    $stage = 'window-display'
     $timer.Start()
     $null = $window.ShowDialog()
     $timer.Stop()
-    if ($null -ne $script:worker -and $script:operation.IsCompleted) { $script:worker.Dispose() }
+    if ($null -ne $script:worker -and ($null -eq $script:operation -or $script:operation.IsCompleted)) { $script:worker.Dispose() }
 } catch {
-    try { Write-JsonAtomic $statusPath @{ session = $session; phase = 'error' } } catch {}
+    try { Write-JsonAtomic $statusPath @{ session = $session; phase = 'error'; stage = $stage; message = $_.Exception.Message; detail = $_.ScriptStackTrace } } catch {}
     # The original app requires the rendered-ready handshake and shows an explicit
     # native error if WPF/PowerShell is unavailable. Never fall back to hidden /S.
     exit 1

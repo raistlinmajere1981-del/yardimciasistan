@@ -20,6 +20,13 @@ module.exports = async function verifyWindowsNativeAfterPack(context) {
   const actualVc = readFileSync(join(context.appOutDir, 'resources/vc-runtime', 'VC_redist.' + arch + '.exe'));
   if (!actualVc.equals(expectedVc)) throw Error('Paketlenmiş Microsoft VC++ çalışma zamanı doğrulanamadı.');
 
+  for (const name of ['windows-install.ps1', 'windows-launch.ps1']) {
+    const helperSource = readFileSync(join(root, 'apps/desktop-app/resources/updater', name));
+    const helperPacked = readFileSync(join(context.appOutDir, 'resources/updater', name));
+    if (!helperPacked.equals(helperSource)) throw Error('Paketlenmiş güncelleme yardımcısı kaynak ile uyuşmuyor: ' + name);
+    if (!helperPacked.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]))) throw Error('PowerShell 5.1 güncelleme yardımcısı UTF-8 BOM içermiyor: ' + name);
+    if (/[\u2018-\u201e]/u.test(helperPacked.toString('utf8'))) throw Error('PowerShell yardımcısında tipografik tırnak karakteri var: ' + name);
+  }
   const asar = join(context.appOutDir, 'resources/app.asar');
   const packageJson = JSON.parse(extractFile(asar, 'node_modules/@napi-rs/image/package.json').toString());
   const appJson = JSON.parse(extractFile(asar, 'package.json').toString());

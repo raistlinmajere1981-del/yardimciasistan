@@ -50,6 +50,23 @@ jobs:
       - name: Masaüstü strict typecheck
         run: npm run typecheck:strict -w @yardimci-asistan/desktop-app
 
+      - name: Windows PowerShell 5.1 gerçek sözdizimi kontrolü
+        shell: powershell
+        run: |
+          foreach ($name in @('windows-install.ps1', 'windows-launch.ps1')) {
+            $tokens = $null
+            $parseErrors = $null
+            $file = (Resolve-Path ("apps/desktop-app/resources/updater/" + $name)).Path
+            $null = [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$parseErrors)
+            if ($parseErrors.Count -ne 0) {
+              $parseErrors | Format-List | Out-Host
+              throw "Windows update helper PowerShell syntax validation failed: $name"
+            }
+          }
+
+      - name: Gerçek Windows PowerShell 5.1 güncelleme yardımcısı
+        run: node scripts/smoke-desktop-windows-updater-native.mjs
+
       - name: Windows x64 NSIS installer üret
         run: npm run pack:desktop:win
 

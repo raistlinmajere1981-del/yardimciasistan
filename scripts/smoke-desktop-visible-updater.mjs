@@ -12,6 +12,7 @@ const { compareVersions } = require("@yardimci-asistan/shared");
 const compiled = fs.readFileSync("apps/desktop-app/dist-electron/desktop-update-service.js", "utf8");
 const compiledIpc = fs.readFileSync("apps/desktop-app/dist-electron/ipc/desktop-update-ipc.js", "utf8");
 const helper = fs.readFileSync("apps/desktop-app/resources/updater/windows-install.ps1", "utf8");
+const launcher = fs.readFileSync("apps/desktop-app/resources/updater/windows-launch.ps1", "utf8");
 const fixtures = [];
 const read = file => JSON.parse(fs.readFileSync(file, "utf8"));
 const write = (file, value) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value)); };
@@ -27,6 +28,7 @@ function fixture({ platform = "win32", packaged = true, launch = "ready", curren
   const powershell = path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const source = path.join(resources, "updater", "windows-install.ps1");
   fs.mkdirSync(path.dirname(source), { recursive: true }); fs.writeFileSync(source, helper);
+  const launcherSource = path.join(path.dirname(source), "windows-launch.ps1"); fs.writeFileSync(launcherSource, launcher);
   fs.mkdirSync(path.dirname(powershell), { recursive: true }); fs.writeFileSync(powershell, "NOT AN EXECUTABLE");
   fs.writeFileSync(appPath, "NOT AN EXECUTABLE");
   const installerPath = path.join(updates, "downloads", "YardimciAsistan-Setup-2.0.0.exe");
@@ -37,10 +39,10 @@ function fixture({ platform = "win32", packaged = true, launch = "ready", curren
   write(path.join(updates, "pending.json"), pending);
   write(path.join(updates, "settings.json"), { version: 1, customBaseUrl: "https://example.invalid/custom",
     autoCheckEnabled: false, lastCheckedAt: "", latestVersion: "2.0.0", latestNotes: ["preserve"] });
-  const handlers = new Map(), calls = [], quits = [], alive = new Set([731, 4242]);
+  const handlers = new Map(), calls = [], quits = [], alive = new Set([731, 4242, 4343]);
   const logs = { info: x => calls.push(["info", x.event]), warn: x => calls.push(["warn", x.event]), error: x => calls.push(["error", x.event]) };
   let fakeClock = Date.now();
-  class Clock extends Date { static now() { return launch === "timeout" ? (fakeClock += 45_001) : Date.now(); } }
+  class Clock extends Date { static now() { return ["timeout", "broker-no-ready"].includes(launch) ? (fakeClock += 45_001) : Date.now(); } }
   const app = { isPackaged: packaged, getVersion: () => currentVersion, whenReady: async () => {}, requestSingleInstanceLock: () => true,
     quit: () => quits.push("quit"), relaunch: () => assert.fail("updater must never relaunch the old Electron executable") };
   const module = { exports: {} };
@@ -56,14 +58,21 @@ function fixture({ platform = "win32", packaged = true, launch = "ready", curren
         // This is the only launcher implementation used in the smoke. No real
         // child_process method can be reached, even with mocked win32 metadata.
         calls.push(["spawn", exe, args, options]);
-        const child = Object.assign(new EventEmitter(), { pid: 4242, unref() {} });
+        const child = Object.assign(new EventEmitter(), { pid: 4343, unref() {} });
         const request = read(args.at(-1));
         assert.equal(calls.some(([type]) => type === "backup"), true, "backup precedes launch");
-        assert.equal(fs.readFileSync(args[args.indexOf("-File") + 1], "utf8"), helper);
-        if (["ready", "ready-dead", "failed"].includes(launch)) write(path.join(options.cwd, "status.json"), {
-          session: request.session, phase: launch.startsWith("ready") ? "ready" : "error"
+        assert.equal(fs.readFileSync(args[args.indexOf("-File") + 1], "utf8"), launcher);
+        assert.equal(fs.readFileSync(path.join(options.cwd, "windows-install.ps1"), "utf8"), helper);
+        if (!["dead", "spawn-error", "timeout", "broker-failure", "broker-no-pid"].includes(launch)) write(path.join(options.cwd, "launcher.json"), { session: launch === "wrong-session" ? "invalid" : request.session, helperPid: launch === "broker-pid" ? 4343 : launch === "parent-pid" ? 731 : 4242 });
+        if (["ready", "ready-dead", "failed", "wrong-session", "broker-pid", "parent-pid"].includes(launch)) write(path.join(options.cwd, "status.json"), {
+          session: request.session, phase: launch.startsWith("ready") ? "ready" : "error",
+          ...(launch === "failed" ? { stage: "wpf-initialization", message: "Native WPF fixture failure", detail: "fixture stack" } : {})
         });
-        if (launch === "dead" || launch === "ready-dead") alive.delete(4242);
+        if (launch === "ready-dead") alive.delete(4242);
+        if (launch !== "timeout" && launch !== "spawn-error") {
+          alive.delete(4343);
+          queueMicrotask(() => child.emit("exit", launch === "broker-failure" ? 1 : 0, null));
+        }
         if (launch === "spawn-error") queueMicrotask(() => child.emit("error", new Error("spawn failed")));
         return child;
       } };
@@ -97,7 +106,7 @@ function fixture({ platform = "win32", packaged = true, launch = "ready", curren
   const status = () => handlers.get("update:getStatus")();
   const invoke = () => handlers.get("update:restartAndInstall")();
   const marker = () => read(path.join(updates, "installing.json"));
-  return { root, resources, systemRoot, powershell, source, userData, updates, installerPath, pending, service, ipc, handlers, calls, quits, alive, app, invoke, status, marker };
+  return { root, resources, systemRoot, powershell, source, launcherSource, userData, updates, installerPath, pending, service, ipc, handlers, calls, quits, alive, app, invoke, status, marker };
 }
 
 try {
@@ -108,9 +117,9 @@ try {
     const spawns = f.calls.filter(([name]) => name === "spawn"); assert.equal(spawns.length, 1);
     const [, executable, args, options] = spawns[0];
     assert.equal(executable, f.powershell);
-    assert.deepEqual(Array.from(args.slice(0, 10)), ["-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", path.join(options.cwd, "windows-install.ps1")]);
-    assert.equal(args[10], "-RequestPath"); assert.equal(args.length, 12);
-    assert.equal(options.shell, false); assert.equal(options.detached, true); assert.equal(options.stdio, "ignore");
+    assert.deepEqual(Array.from(args.slice(0, 8)), ["-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass", "-File", path.join(options.cwd, "windows-launch.ps1")]);
+    assert.equal(args[8], "-RequestPath"); assert.equal(args.length, 10); assert.equal(options.windowsHide, true);
+    assert.equal(options.shell, false); assert.equal(options.detached, false); assert.equal(options.stdio[0], "ignore"); assert.equal(typeof options.stdio[1], "number"); assert.equal(options.stdio[1], options.stdio[2]); assert.ok(fs.existsSync(path.join(options.cwd, "helper.log")));
     assert.equal(options.cwd.startsWith(f.resources), false); assert.ok(options.cwd.includes("O'Brien & $(no-command) `Türkçe"));
     assert.equal(f.marker().safetyBackupFolderName, "retained-safety"); assert.equal(f.marker().helperPid, 4242);
     assert.equal(read(path.join(options.cwd, "proceed.json")).session, f.marker().helperSession);
@@ -132,17 +141,21 @@ try {
     assert.ok(fs.existsSync(path.join(f.userData, "backups", "retained-safety")));
     assertions++;
   }
-  for (const launch of ["failed", "dead", "ready-dead", "spawn-error", "timeout"]) {
+  for (const launch of ["failed", "dead", "ready-dead", "spawn-error", "timeout", "broker-failure", "broker-no-pid", "broker-no-ready", "wrong-session", "broker-pid", "parent-pid"]) {
     const f = fixture({ launch }); assert.equal((await f.invoke()).ok, false);
     assert.equal(f.quits.length, 0); assert.ok(fs.existsSync(path.join(f.updates, "pending.json")));
     assert.equal(fs.existsSync(path.join(f.updates, "installing.json")), false);
     assert.equal(f.calls.filter(([name]) => name === "notification").length, 1);
+    if (launch === "failed") {
+      assert.match(f.calls.find(([name]) => name === "notification")[1].detail, /wpf-initialization.*Native WPF fixture failure/);
+      assert.match(f.status().lastResult.message, /Native WPF fixture failure/);
+    }
     const [, , args] = f.calls.find(([name]) => name === "spawn");
     assert.equal(fs.existsSync(path.join(path.dirname(args.at(-1)), "proceed.json")), false, "late helper cannot install after handshake timeout");
     assert.ok(fs.existsSync(path.join(path.dirname(args.at(-1)), "cancel.json")));
     assertions++;
   }
-  for (const corruption of ["hash", "size", "outside", "symlink", "missing-powershell", "missing-resource"]) {
+  for (const corruption of ["hash", "size", "outside", "symlink", "missing-powershell", "missing-resource", "missing-launcher"]) {
     const f = fixture();
     if (corruption === "hash") fs.writeFileSync(f.installerPath, Buffer.alloc(f.pending.size, "x"));
     if (corruption === "size") fs.appendFileSync(f.installerPath, "x");
@@ -153,6 +166,7 @@ try {
     }
     if (corruption === "missing-powershell") fs.unlinkSync(f.powershell);
     if (corruption === "missing-resource") fs.unlinkSync(f.source);
+    if (corruption === "missing-launcher") fs.unlinkSync(f.launcherSource);
     assert.equal((await f.invoke()).ok, false);
     assert.equal(f.calls.some(([name]) => name === "spawn" || name === "backup"), false, "integrity/platform checks precede helper and backup");
     assert.ok(fs.existsSync(f.installerPath)); assert.ok(fs.existsSync(path.join(f.updates, "pending.json")));
@@ -273,13 +287,24 @@ try {
   for (const filename of ["electron-builder.yml", "electron-builder.win32.yml"]) {
     const config = await getConfig(path.resolve("apps/desktop-app"), filename, null);
     await validateConfiguration(config, new DebugLogger(false));
-    assert.ok(config.win.extraResources.some(resource => resource.from === "resources/updater" && resource.to === "updater" && resource.filter.includes("windows-install.ps1")));
+    assert.ok(config.win.extraResources.some(resource => resource.from === "resources/updater" && resource.to === "updater" && resource.filter.includes("windows-install.ps1") && resource.filter.includes("windows-launch.ps1")));
     assert.equal(config.nsis.include, "resources/updater/installer.nsh");
     assert.equal(config.nsis.perMachine, true); assert.equal(config.nsis.oneClick, false);
   }
   assert.match(read("apps/desktop-app/package.json").scripts["pack:win32"], /--ia32.*electron-builder\.win32\.yml/);
   assert.ok(fs.readFileSync("apps/desktop-app/resources/updater/windows-install.ps1").subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])), "Windows PowerShell 5.1 needs the UTF-8 BOM for Turkish copy");
+  // PowerShell treats smart quotes as string delimiters even within ASCII-quoted
+  // text. Guard this exact regression on Linux as well as the native parser.
+  assert.doesNotMatch(helper, /[\u2018-\u201e]/u, "PowerShell helper must not contain smart quotation marks");
+  assert.doesNotMatch(launcher, /[\u2018-\u201e]/u);
+  assert.match(launcher, /Start-Process -FilePath \$powershell -ArgumentList \$arguments -WorkingDirectory \$directory -WindowStyle Normal -PassThru/);
+  assert.match(launcher, /helperPid = \$child.Id/);
+  assert.doesNotMatch(launcher, /-Verb RunAs|proceed\.json|Invoke-Expression/);
   assert.ok(helper.includes('Add_ContentRendered'));
+  assert.ok(helper.includes('DispatcherPriority]::Background'));
+  assert.ok(helper.includes('$window.IsLoaded -and $window.IsVisible'));
+  assert.equal((helper.match(/\[NullString\]::Value/g) || []).length, 2);
+  assert.doesNotMatch(helper, /\[IO\.File\]::Replace\([^\n]+, \$null\)/);
   assert.ok(helper.includes("Status 'ready'"));
   for (const phase of ["preparing", "permission", "installing", "finishing", "error", "unverified"]) assert.ok(helper.includes(`'${phase}'`));
   assert.ok(helper.indexOf('while (-not $parent.HasExited)') < helper.indexOf('Start-Process -FilePath $installerPath'));

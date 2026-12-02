@@ -45,7 +45,7 @@ import { getInstallation } from "../../../scripts/lib/installation-registry.mjs"
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const monorepoRoot = join(repoRoot, "..", "..");
 const args = new Set(process.argv.slice(2));
-const allowedArgs = new Set(['--help','-h','--plan-local','--dry-run','--yes','--with-downloads','--fresh-web-module','--activate-updates','--resume-finalize']);
+const allowedArgs = new Set(['--help','-h','--plan-local','--dry-run','--yes','--with-downloads','--fresh-web-module','--activate-updates','--resume-finalize','--verify-download-body']);
 if ([...args].some(arg => !allowedArgs.has(arg))) fail('Bilinmeyen deploy seçeneği. --help kullanın.');
 const dryRun = args.has('--dry-run');
 const assumeYes = args.has('--yes');
@@ -53,6 +53,8 @@ const withDownloads = args.has('--with-downloads');
 const freshWebModule = args.has('--fresh-web-module');
 const activateUpdates = args.has('--activate-updates');
 const resumeFinalize = args.has('--resume-finalize');
+const verifyDownloadBody = args.has('--verify-download-body');
+if (verifyDownloadBody && !withDownloads) fail('--verify-download-body için --with-downloads gerekir.');
 if ((freshWebModule || activateUpdates) && !withDownloads) fail('--fresh-web-module ve --activate-updates için --with-downloads gerekir.');
 if (dryRun && assumeYes) fail('--dry-run ve --yes birlikte kullanılamaz.');
 if (resumeFinalize && (!assumeYes || dryRun || !withDownloads || !freshWebModule || !activateUpdates)) fail('--resume-finalize yalnız tam temiz release sonrası --with-downloads --fresh-web-module --activate-updates --yes ile kullanılabilir.');
@@ -70,7 +72,8 @@ Secenekler:
   --plan-local       Yerel paket, hash ve kontrollü temizleme planı; uzak bağlantı yok.
   --with-downloads    Windows x64/x86, Companion ve Bayi release APK'leri.
   --fresh-web-module  Aynı planda hazırlanmış web modülünü --fresh --skip-pack ile kurar.
-  --activate-updates  Tüm site/dosya HTTP+SHA-256 kontrollerinden sonra Windows feed'lerini etkinleştirir.
+  --activate-updates  Site, sunucu SHA-256 ve HTTP HEAD/boyut kontrollerinden sonra update feed'lerini etkinleştirir.
+  --verify-download-body  İsteğe bağlı: HTTP üzerinden kurulum dosyalarının tamamını tekrar indirip SHA-256 doğrula.
   --resume-finalize  Yalnız önceden yüklenmiş 2.0.11 release'i doğrular ve kalan feed/temizleme adımlarını bitirir; yeniden yükleme yapmaz.
   Toplu temiz yayın: --with-downloads --fresh-web-module --activate-updates --dry-run (veya --yes).
 
@@ -154,7 +157,7 @@ if (withDownloads) {
 }
 
 if (args.has('--plan-local')) {
-  console.log(JSON.stringify({...localPlan,downloads:downloadArtifacts.map(({label,name,size,sha256})=>({label,name,size,sha256})),webModule:webPlan ?? null,activateUpdates,activationOrder:[...(freshWebModule?['web-module-fresh']:[]),'site',...(withDownloads?['downloads']:[]),'HTTP-and-SHA256',...(activateUpdates?['Windows-and-Android-update-feeds']:[])]},null,2));
+  console.log(JSON.stringify({...localPlan,downloads:downloadArtifacts.map(({label,name,size,sha256})=>({label,name,size,sha256})),webModule:webPlan ?? null,activateUpdates,downloadVerification:verifyDownloadBody?'http-full-body':'remote-sha256-and-http-head',activationOrder:[...(freshWebModule?['web-module-fresh']:[]),'site',...(withDownloads?['downloads']:[]),verifyDownloadBody?'HTTP-and-SHA256':'remote-SHA256-and-HTTP-HEAD',...(activateUpdates?['Windows-and-Android-update-feeds']:[])]},null,2));
   process.exit(0);
 }
 
@@ -531,6 +534,28 @@ function formatBytes(bytes) {
 }
 async function smokeDownloads(base, artifacts, manifests) {
   for (const artifact of artifacts) {
+    // The exact uploaded bytes are already checked before atomic rename. Check
+    // the final server path too, then use HEAD by default to avoid downloading
+    // hundreds of MB across the developer's limited internet connection.
+    const serverHash = sshCapture(`php -r 'echo hash_file("sha256", $argv[1]);' '${remoteDownloads}/${artifact.name}'`);
+    if (serverHash !== artifact.sha256) fail(`${artifact.label}: sunucu SHA-256 uyuşmazlığı.`);
+    if (!verifyDownloadBody) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 20000);
+      try {
+        const response = await fetch(`${base}/downloads/${encodeURIComponent(artifact.name)}`, {
+          method: "HEAD",
+          headers: {"Cache-Control":"no-cache", "Accept-Encoding":"identity"},
+          signal: controller.signal
+        });
+        if (response.status !== 200 || Number(response.headers.get("content-length")) !== artifact.size
+          || (response.headers.has("content-encoding") && response.headers.get("content-encoding") !== "identity")) {
+          fail(`${artifact.label}: HTTP HEAD/boyut doğrulaması başarısız (${response.status}).`);
+        }
+        console.log(`${artifact.label} download: HEAD 200 + boyut + sunucu SHA-256 (${artifact.name}); gövde indirilmedi.`);
+      } finally { clearTimeout(timer); }
+      continue;
+    }
     const controller = new AbortController();
     const transferTimeout = Math.max(60000, Math.min(600000, Math.ceil(artifact.size / (256 * 1024)) * 1000));
     const timer = setTimeout(() => controller.abort(), transferTimeout);

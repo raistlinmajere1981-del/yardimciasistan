@@ -42,6 +42,7 @@ win:
       to: updater
       filter:
         - windows-install.ps1
+        - windows-launch.ps1
     - from: resources/native-image
       to: native-image
       filter:

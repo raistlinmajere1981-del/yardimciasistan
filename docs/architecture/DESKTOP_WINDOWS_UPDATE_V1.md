@@ -9,6 +9,7 @@ SQLite or applying pending data maintenance.
 ## Independent installation window
 
 Windows x64 and x86 configurations include `resources/updater/windows-install.ps1`
+and `resources/updater/windows-launch.ps1`
 through Windows `extraResources`; the x86 configuration inherits the base Windows
 resources. The source requires the Windows inbox PowerShell 5.1 and WPF. It is
 copied verbatim to `userData/updates/sessions/<uuid>/`, alongside a validated JSON
@@ -24,11 +25,20 @@ when its owner has exited. A new `installing.json` keeps the pending record and
 backup folder name, adding `helperSession` and `helperPid`. Existing markers
 without helper fields retain the previous result reconciliation behavior.
 
-PowerShell is spawned with an argument array, `shell: false`, `-NoProfile`, `-STA`
-and `-File`. Request values never become script/command text. The helper validates
+The service spawns the short-lived PowerShell broker with an argument array,
+`shell: false`, `detached: false`, `windowsHide: true`, and `-File`.
+The broker starts the WPF helper using PowerShell `Start-Process` with a
+normal window and a session working directory, then atomically publishes
+`launcher.json` with the session and actual helper PID. Broker exit 0 is
+expected; it is not helper exit or readiness. The service requires a valid
+session-bound helper PID, a live helper, and the helper's own ready status
+before authorization. Request values never become script/command text.
+The helper validates
 its request location/session, version/hash/size, direct download path, reparse
 points and requesting executable/process identity. It renders WPF and initializes
-its worker before writing `ready` to its session's atomic `status.json`. Only that
+its worker before writing `ready` to its session's atomic `status.json`. The
+render event and background dispatcher check share an idempotent worker start;
+both require a loaded, visible window with a native handle. Only that
 acknowledgment lets the service write `proceed.json`, remove `pending.json` and quit
 the current app. There is no updater `app.relaunch()`.
 
@@ -85,7 +95,11 @@ not-verified result never kills the installer.
 
 If PowerShell, WPF or the packaged source cannot start/render/acknowledge, the app
 shows an explicit native error and stays open. `pending.json` and the safety backup
-are retained for retry, with no silent installer launch or exit. Late helpers lack
+are retained for retry, with no silent installer launch or exit. The session's
+`status.json` carries the failing stage and exception, and `helper.log` captures
+broker output even before WPF script initialization. PowerShell 5.1 atomic
+replacement uses `[NullString]::Value` rather than a coerced empty backup path.
+Late helpers lack
 `proceed.json` and cannot install after a failed handshake.
 
 ## Verification boundary and next-release Windows sequence
@@ -95,6 +109,40 @@ with a stubbed process launcher and temporary data, checks startup deferral and
 recovery, and loads/merges/schema-validates both builder configurations without
 building installers. Native helper state assertions inspect source on Linux;
 they do not execute WPF, UAC, NSIS or prove Windows file-lock behavior.
+PowerShell 5.1 parses typographic quotes as string delimiters; the
+2.5.2 -> 2.5.3 real-device failure was reproduced with five parser errors
+caused by U+2019 in a single-quoted Turkish message. Rewriting that message
+yielded zero parser errors and a real ready/cancel handshake on Windows.
+The Linux smoke and Windows afterPack reject smart quotes, and afterPack checks
+the packaged helper bytes and UTF-8 BOM. The Windows installer workflow checks
+the native PowerShell 5.1 parser before the real WPF smoke.
+The Windows installer workflow also runs `scripts/smoke-desktop-windows-updater-native.mjs`
+with the actual Electron runtime, PowerShell 5.1 broker and WPF helper.
+It verifies readiness, exits the Electron parent, checks the helper still
+lives, withholds authorization and checks the terminal cancellation status.
+This native smoke deliberately never launches an installer or requests UAC.
+
+Real Windows 10 diagnosis of 2.5.4 -> 2.5.5: all four detached PowerShell
+stdio combinations exited 0 without executing a probe; all four non-detached
+combinations executed it. A direct non-detached helper was insufficient for
+Electron parent exit. The Start-Process broker survived actual Electron 44.7.0
+exit. An isolated test harness used the installed helper and cached 2.5.5
+installer, obtained readiness, authorized, exited, and received the actual
+new app's success.json plus settings success. No network redownload or app
+ASAR edit was required. This is evidence for the broker design, not yet
+acceptance of the subsequently packaged production service.
+
+**2026-12-02 production acceptance:** The operator manually installed the local-only
+2.5.6 package and applied the live 2.5.7 update through the application UI on
+Windows. The operator reported a visible update-tracking window with an activity
+bar and successful completion without errors. This closes the normal update
+path regression. It does not assert that every exceptional case or both Windows
+architectures were exercised on real devices in this final acceptance run.
+2.5.7 (Android versionCode 36) is published with empty update notes; web module
+2.5.0 is unchanged. Release verification uses server-side SHA-256 plus HTTP HEAD
+and size by default, with full HTTP body verification available explicitly via
+`--verify-download-body`.
+
 
 For the next authorized release, validate on disposable Windows x64 and x86 VMs
 with a real prior installation, a backed-up database and representative slow CPU

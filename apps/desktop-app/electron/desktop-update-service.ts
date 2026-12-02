@@ -113,6 +113,9 @@ interface InstallHelperStatus {
   phase: string;
   installerPid?: number;
   outcome?: string;
+  message?: string;
+  stage?: string;
+  detail?: string;
 }
 
 const HELPER_READY_TIMEOUT_MS = 90_000;
@@ -898,8 +901,9 @@ async function startPendingDesktopUpdate(userDataPath: string): Promise<boolean>
     await verifyPendingInstaller(paths, pending); // Size, path and SHA BEFORE any helper invocation.
     if (compareVersions(pending.targetVersion, app.getVersion()) <= 0) return false;
     const source = path.join(process.resourcesPath, "updater", "windows-install.ps1");
+    const launcherSource = path.join(process.resourcesPath, "updater", "windows-launch.ps1");
     const powershell = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    if (!fs.existsSync(source) || !fs.existsSync(powershell)) {
+    if (!fs.existsSync(source) || !fs.existsSync(launcherSource) || !fs.existsSync(powershell)) {
       throw new Error("Windows kurulum penceresi kullanılamıyor (PowerShell veya yardımcı dosya eksik).");
     }
     const safetyBackup = createUpdateSafetyBackup(userDataPath, pending.targetVersion);
@@ -910,6 +914,8 @@ async function startPendingDesktopUpdate(userDataPath: string): Promise<boolean>
     // keep no script/exe/cwd handle in the directory NSIS replaces.
     const script = path.join(directory, "windows-install.ps1");
     fs.copyFileSync(source, script, fs.constants.COPYFILE_EXCL);
+    const launcher = path.join(directory, "windows-launch.ps1");
+    fs.copyFileSync(launcherSource, launcher, fs.constants.COPYFILE_EXCL);
     const request = path.join(directory, "request.json");
     writeJsonAtomic(request, {
       protocol: 1, session, targetVersion: pending.targetVersion,
@@ -921,21 +927,51 @@ async function startPendingDesktopUpdate(userDataPath: string): Promise<boolean>
       ...(safetyBackup ? { safetyBackupFolderName: safetyBackup.folderName } : {})
     };
     writeJsonAtomic(paths.installing, installingState);
-    const child = spawn(powershell, [
-      "-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass",
-      "-WindowStyle", "Hidden", "-File", script, "-RequestPath", request
-    ], { detached: true, stdio: "ignore", windowsHide: true, cwd: directory, shell: false });
+    // The short-lived PowerShell broker uses Start-Process to create a helper
+    // that survives Electron shutdown. A detached powershell.exe can exit 0
+    // without executing a script on Windows; the broker must NOT be detached.
+    const helperLog = path.join(directory, "helper.log");
+    const helperLogFd = fs.openSync(helperLog, "a");
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(powershell, [
+        "-NoLogo", "-NoProfile", "-NonInteractive", "-STA", "-ExecutionPolicy", "Bypass",
+        "-File", launcher, "-RequestPath", request
+      ], { detached: false, stdio: ["ignore", helperLogFd, helperLogFd], windowsHide: true, cwd: directory, shell: false });
+    } finally {
+      fs.closeSync(helperLogFd);
+    }
     let launchError: Error | undefined;
+    let launcherExit: number | string | undefined;
     child.on("error", (error) => { launchError = error; });
+    child.on("exit", (code, signal) => { launcherExit = code ?? signal ?? "unknown"; });
     child.unref();
-    if (child.pid !== undefined) installingState.helperPid = child.pid;
-    writeJsonAtomic(paths.installing, installingState);
     const deadline = Date.now() + HELPER_READY_TIMEOUT_MS;
     while (Date.now() < deadline) {
       if (launchError) throw launchError;
-      if (!isProcessRunning(child.pid)) break;
       const status = readJsonFile<InstallHelperStatus>(path.join(directory, "status.json"));
-      if (status?.session === session && status.phase === "ready") {
+      if (status?.session === session && status.phase === "error") {
+        const reason = typeof status.message === "string" ? status.message : "Yardımcı işlem hata bildirdi.";
+        const stage = typeof status.stage === "string" ? ` (${status.stage})` : "";
+        throw new Error(`Windows kurulum yardımcısı${stage}: ${reason}`);
+      }
+      if (launcherExit !== undefined && launcherExit !== 0) {
+        throw new Error(`Windows kurulum başlatıcısı hata ile kapandı (çıkış: ${launcherExit}).`);
+      }
+      if (installingState.helperPid === undefined) {
+        const launched = readJsonFile<{ session: string; helperPid: number }>(path.join(directory, "launcher.json"));
+        if (launched?.session === session && Number.isSafeInteger(launched.helperPid)
+          && launched.helperPid > 0 && launched.helperPid !== child.pid && launched.helperPid !== process.pid) {
+          installingState.helperPid = launched.helperPid;
+          writeJsonAtomic(paths.installing, installingState);
+        } else if (launcherExit === 0 || !isProcessRunning(child.pid)) {
+          throw new Error("Windows kurulum başlatıcısı yardımcı işlem kimliğini bildirmedi.");
+        }
+      }
+      if (installingState.helperPid !== undefined && !isProcessRunning(installingState.helperPid)) {
+        throw new Error("Windows kurulum yardımcısı hazır olmadan kapandı.");
+      }
+      if (status?.session === session && status.phase === "ready" && installingState.helperPid !== undefined) {
         desktopLog.info({ scope: "update", event: "update.install.started",
           message: "Görünür Windows kurulum yardımcısı hazır.",
           meta: { targetVersion: pending.targetVersion, safetyBackupFolderName: safetyBackup?.folderName } });
@@ -945,7 +981,6 @@ async function startPendingDesktopUpdate(userDataPath: string): Promise<boolean>
         removeIfExists(paths.pending);
         return true;
       }
-      if (status?.phase === "error") break;
       await new Promise((resolve) => setTimeout(resolve, 150));
     }
     throw new Error("Windows kurulum penceresinin açıldığı doğrulanamadı. Kurulum başlatılmadı.");
@@ -958,7 +993,9 @@ async function startPendingDesktopUpdate(userDataPath: string): Promise<boolean>
     removeIfExists(paths.installing);
     const message = error instanceof Error ? error.message : "Kurulum penceresi açılamadı.";
     try { recordInstallResult(paths, "error", pending.targetVersion, message); } catch { /* Still notify if storage is unavailable. */ }
-    desktopLog.error({ scope: "update", event: "update.install.failed", message: "Görünür kurulum başlatılamadı.", error });
+    const helperStatus = directory ? readJsonFile<InstallHelperStatus>(path.join(directory, "status.json")) : null;
+    desktopLog.error({ scope: "update", event: "update.install.failed", message: "Görünür kurulum başlatılamadı.", error,
+      meta: { helperDirectory: directory, helperStage: helperStatus?.stage, helperDetail: helperStatus?.detail } });
     await app.whenReady();
     await dialog.showMessageBox({ type: "error", title: "Yardımcı Asistan güncellemesi",
       message: "Güncelleme başlatılmadı. Uygulama açık bırakıldı.", detail: message, buttons: ["Tamam"] });
